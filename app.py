@@ -32,7 +32,7 @@ st.markdown("Transform meeting discussions into actionable engineering tasks (10
 # CONFIGURATION
 # ============================================================================
 
-OLLAMA_MODEL = "mistral"
+OLLAMA_MODEL = "phi"
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 
 # Check Ollama availability
@@ -60,53 +60,57 @@ def preprocess_text(text: str) -> str:
 def analyze_with_ollama(transcript: str) -> Dict:
     """Analyze meeting using Ollama and extract tasks"""
     
-    system_prompt = """You are an expert at analyzing engineering meetings.
-Extract and summarize tasks from this meeting transcript.
+    system_prompt = """You are an expert at analyzing engineering meetings and extracting actionable tasks.
+Your response MUST be ONLY a valid JSON object with no other text or markdown.
+Do not include code fences, explanations, or anything else."""
 
-RETURN ONLY VALID JSON (no other text):
-{
-    "meeting_summary": "2-3 sentence summary",
+    user_prompt = f"""Analyze this meeting transcript and extract tasks. 
+Return ONLY this JSON structure with no markdown or extra text:
+{{
+    "meeting_summary": "2-3 sentence summary of the meeting",
     "tasks": [
-        {
-            "task_title": "task title (max 10 words)",
+        {{
+            "task_title": "brief task title",
             "description": "1-2 sentence description",
-            "priority": "High/Medium/Low",
+            "priority": "High or Medium or Low",
             "team": "team name or Unknown"
-        }
+        }}
     ]
-}"""
+}}
 
-    user_prompt = f"""Analyze this meeting and extract actionable tasks:
-
-{transcript}
-
-Return ONLY the JSON object, no markdown or extra text."""
+Meeting transcript:
+{transcript}"""
 
     try:
         response = ollama.generate(
             model=OLLAMA_MODEL,
-            prompt=f"{system_prompt}\n\n{user_prompt}",
+            prompt=user_prompt,
             stream=False,
             system=system_prompt
         )
         
-        response_text = response['response']
+        response_text = response['response'].strip()
         
-        # Extract JSON from response
+        # Extract JSON from response - more robust parsing
         json_start = response_text.find('{')
         json_end = response_text.rfind('}') + 1
         
         if json_start != -1 and json_end > json_start:
             json_str = response_text[json_start:json_end]
-            return json.loads(json_str)
+            try:
+                return json.loads(json_str)
+            except json.JSONDecodeError:
+                # If JSON parsing fails, return structured error response
+                return {
+                    "meeting_summary": response_text[:300],
+                    "tasks": []
+                }
         else:
             return {
-                "meeting_summary": response_text[:200],
+                "meeting_summary": response_text[:300] if response_text else "Could not parse response",
                 "tasks": []
             }
     
-    except json.JSONDecodeError:
-        return {"meeting_summary": "Error parsing response", "tasks": []}
     except Exception as e:
         st.error(f"Error: {str(e)}")
         return {"meeting_summary": "Analysis failed", "tasks": []}
