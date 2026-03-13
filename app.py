@@ -280,6 +280,179 @@ def transcribe_audio(audio_file) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Audio processing error: {str(e)}"
 
+# ============================================================================
+# ENHANCED SPEAKER DETECTION FUNCTIONS
+# ============================================================================
+
+def extract_speaker_characteristics(audio_file) -> Tuple[int, Dict]:
+    """
+    Enhanced speaker detection using acoustic features.
+    Estimates speaker count and returns audio characteristics.
+    Uses MFCC, spectral centroid, and energy for differentiation.
+    
+    Returns (estimated_speaker_count, characteristics_dict)
+    """
+    if not librosa:
+        return 2, {}
+    
+    try:
+        import io
+        from pathlib import Path
+        
+        # Try to import sklearn for clustering, but don't fail if it's not available
+        try:
+            from sklearn.cluster import KMeans
+            sklearn_available = True
+        except ImportError:
+            sklearn_available = False
+        
+        # Get file extension
+        file_ext = Path(audio_file.name).suffix or ".mp3"
+        
+        # Create a simple temp filename
+        temp_dir = Path(tempfile.gettempdir())
+        tmp_name = f"meeting_char_{os.getpid()}{file_ext}"
+        tmp_path = temp_dir / tmp_name
+        tmp_path_str = str(tmp_path)
+        
+        # Read and save audio file
+        file_data = audio_file.read()
+        if not file_data or len(file_data) == 0:
+            return 2, {}
+        
+        with open(tmp_path_str, 'wb') as f:
+            f.write(file_data)
+            f.flush()
+            os.fsync(f.fileno())
+        
+        import time
+        time.sleep(0.2)
+        
+        # Verify file exists
+        if not os.path.exists(tmp_path_str) or os.path.getsize(tmp_path_str) == 0:
+            return 2, {}
+        
+        try:
+            # Load audio
+            y, sr = librosa.load(tmp_path_str, sr=16000)
+            
+            # Generate features for speaker differentiation
+            # MFCC features - captures spectral characteristics of voice
+            mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13)
+            mfcc_mean = np.mean(mfcc, axis=1)
+            
+            # Spectral centroid - average frequency
+            centroid = librosa.feature.spectral_centroid(y=y, sr=sr)[0]
+            centroid_mean = np.mean(centroid)
+            
+            # RMS Energy - volume characteristics
+            rms = librosa.feature.rms(y=y)[0]
+            rms_mean = np.mean(rms)
+            rms_std = np.std(rms)
+            
+            # Zero crossing rate - indicates voiced vs unvoiced sounds
+            zcr = librosa.feature.zero_crossing_rate(y=y)[0]
+            zcr_mean = np.mean(zcr)
+            
+            # Spectral rolloff - range of frequencies
+            rolloff = librosa.feature.spectral_rolloff(y=y, sr=sr)[0]
+            rolloff_mean = np.mean(rolloff)
+            
+            # Segment audio and analyze by chunks to detect speaker changes
+            # Use 2-second frames for analysis
+            frame_length = 2 * sr  # 2 seconds
+            num_frames = len(y) // frame_length + 1
+            
+            frame_features = []
+            
+            for i in range(num_frames):
+                start = i * frame_length
+                end = start + frame_length
+                frame = y[start:end]
+                
+                if len(frame) < sr:  # Skip if frame too small
+                    continue
+                
+                # Extract features for this frame
+                frame_mfcc = librosa.feature.mfcc(y=frame, sr=sr, n_mfcc=13)
+                frame_energy = np.mean(librosa.feature.rms(y=frame))
+                frame_cents = np.mean(librosa.feature.spectral_centroid(y=frame, sr=sr))
+                
+                # Combine features
+                features = np.concatenate([
+                    np.mean(frame_mfcc, axis=1),
+                    [frame_energy, frame_cents]
+                ])
+                frame_features.append(features)
+            
+            # Cluster frames to detect different speakers
+            estimated_speakers = 2
+            
+            if sklearn_available and len(frame_features) > 2:
+                try:
+                    frame_features_arr = np.array(frame_features)
+                    
+                    # Try clustering with 2-4 speakers
+                    best_speakers = 2
+                    best_inertia = float('inf')
+                    
+                    for n_speakers in range(2, min(5, len(frame_features))):
+                        try:
+                            kmeans = KMeans(n_clusters=n_speakers, random_state=42, n_init=10)
+                            kmeans.fit(frame_features_arr)
+                            
+                            # Use inertia to determine optimal number of clusters
+                            if kmeans.inertia_ < best_inertia:
+                                best_inertia = kmeans.inertia_
+                                best_speakers = n_speakers
+                        except:
+                            pass
+                    
+                    estimated_speakers = best_speakers
+                except:
+                    # Fallback to basic estimation
+                    estimated_speakers = 2 if len(frame_features) > 10 else 1
+            elif len(frame_features) > 10:
+                # Fallback: use energy variance to estimate speaker count
+                try:
+                    energies = [f[-2] for f in frame_features]  # energy is second to last
+                    energy_var = np.var(energies)
+                    energy_mean = np.mean(energies)
+                    estimated_speakers = 3 if energy_var > energy_mean * 0.5 else 2
+                except:
+                    estimated_speakers = 2
+            else:
+                estimated_speakers = 1
+            
+            # Clamp to reasonable range
+            estimated_speakers = max(1, min(estimated_speakers, 4))
+            
+            characteristics = {
+                "mfcc_mean": float(mfcc_mean[0]) if len(mfcc_mean) > 0 else 0,
+                "spectral_centroid": float(centroid_mean),
+                "rms_energy": float(rms_mean),
+                "rms_energy_std": float(rms_std),
+                "zero_crossing_rate": float(zcr_mean),
+                "spectral_rolloff": float(rolloff_mean),
+                "num_frames": num_frames,
+                "audio_duration_s": len(y) / sr
+            }
+            
+            return estimated_speakers, characteristics
+        
+        finally:
+            # Clean up
+            try:
+                if os.path.exists(tmp_path_str):
+                    os.remove(tmp_path_str)
+            except:
+                pass
+    
+    except Exception as e:
+        # Fallback on any error
+        return 2, {}
+
+
 def detect_speakers(audio_file, transcript: str, num_speakers: int = 2) -> str:
     """
     Detect speakers in audio and label the transcript
@@ -549,6 +722,12 @@ if "github_repo" not in st.session_state:
 if "github_enabled" not in st.session_state:
     st.session_state.github_enabled = GITHUB_TOKEN is not None
 
+if "speaker_count" not in st.session_state:
+    st.session_state.speaker_count = 2
+
+if "speaker_characteristics" not in st.session_state:
+    st.session_state.speaker_characteristics = {}
+
 
 
 # ============================================================================
@@ -730,27 +909,50 @@ elif st.session_state.workflow_step == "transcribing":
             # Store transcript from audio
             st.session_state.transcript = result
             
-            progress_bar.progress(80, text="Detecting speakers...")
+            progress_bar.progress(80, text="Analyzing speaker characteristics...")
         
-        # Speaker detection step
+        # Enhanced speaker detection step
         st.markdown("---")
-        st.markdown("#### Step 2: Identifying speakers...")
+        st.markdown("#### Step 2: Detecting speakers and analyzing audio...")
         
         with st.container():
-            labeled_transcript = detect_speakers(st.session_state.audio_file, result, num_speakers=2)
+            # Get enhanced speaker analysis
+            detected_speakers, characteristics = extract_speaker_characteristics(st.session_state.audio_file)
+            st.session_state.speaker_count = detected_speakers
+            st.session_state.speaker_characteristics = characteristics
+            
+            # Get speaker-labeled transcript
+            labeled_transcript = detect_speakers(st.session_state.audio_file, result, num_speakers=detected_speakers)
             
             progress_bar.progress(100, text="Complete!")
             st.empty()  # Clear progress bar
         
-        # Show the labeled transcript
+        # Display speaker detection results
         st.markdown("---")
-        st.markdown("#### Transcribed & Labeled Meeting")
+        st.markdown("### Speaker Detection Results")
         
-        with st.expander("View Transcript", expanded=True):
+        # Show speaker count as prominent metric
+        col1, col2 = st.columns([0.3, 0.7])
+        with col1:
+            st.markdown(f'<div class="metric-box"><div class="metric-value">{detected_speakers}</div><div class="metric-label">Speakers Detected</div></div>', 
+                       unsafe_allow_html=True)
+        
+        # Show detected speaker transcript
+        with col2:
+            st.markdown(f"**Format:** Speaker-labeled conversation")
+            if st.session_state.speaker_characteristics:
+                duration = st.session_state.speaker_characteristics.get('audio_duration_s', 0)
+                if duration > 0:
+                    st.caption(f"Audio duration: {duration:.1f} seconds")
+        
+        st.markdown("---")
+        st.markdown("#### Detected Conversation")
+        
+        with st.expander("View Speaker-Labeled Transcript", expanded=True):
             st.text_area(
-                "Labeled transcript with speaker detection:",
+                "Speaker-labeled conversation:",
                 value=labeled_transcript,
-                height=300,
+                height=350,
                 disabled=True,
                 label_visibility="collapsed"
             )
@@ -760,7 +962,7 @@ elif st.session_state.workflow_step == "transcribing":
         # Proceed to analysis
         col1, col2, col3 = st.columns([0.2, 0.6, 0.2])
         with col2:
-            if st.button("Analyze Meeting", use_container_width=True, type="primary"):
+            if st.button("Continue to Analysis", use_container_width=True, type="primary"):
                 st.session_state.workflow_step = "analyzing"
                 st.rerun()
         
