@@ -201,13 +201,13 @@ def check_audio_dependencies():
     """Check if Whisper and librosa are available"""
     return whisper is not None and librosa is not None
 
-def transcribe_audio(audio_file) -> Tuple[bool, str]:
+def transcribe_audio(audio_file) -> Tuple[bool, str, str]:
     """
-    Transcribe audio file using OpenAI Whisper
-    Returns (success, transcript_or_error)
+    Transcribe audio file using OpenAI Whisper with multilingual support
+    Returns (success, transcript_or_error, detected_language_code)
     """
     if not whisper:
-        return False, "Whisper not installed. Please install: pip install openai-whisper"
+        return False, "Whisper not installed. Please install: pip install openai-whisper", ""
     
     try:
         # Use a simpler temp file approach
@@ -228,7 +228,7 @@ def transcribe_audio(audio_file) -> Tuple[bool, str]:
         # Read the file data
         file_data = audio_file.read()
         if not file_data or len(file_data) == 0:
-            return False, "Uploaded file is empty"
+            return False, "Uploaded file is empty", ""
         
         # Write to disk
         try:
@@ -237,7 +237,7 @@ def transcribe_audio(audio_file) -> Tuple[bool, str]:
                 f.flush()
                 os.fsync(f.fileno())
         except Exception as e:
-            return False, f"Failed to save audio file: {str(e)}"
+            return False, f"Failed to save audio file: {str(e)}", ""
         
         # Give Windows time to finalize the file
         import time
@@ -245,29 +245,30 @@ def transcribe_audio(audio_file) -> Tuple[bool, str]:
         
         # Verify file exists and is readable
         if not os.path.exists(tmp_path_str):
-            return False, "Audio file not found after saving"
+            return False, "Audio file not found after saving", ""
         
         file_size = os.path.getsize(tmp_path_str)
         if file_size == 0:
-            return False, "Saved audio file is empty"
+            return False, "Saved audio file is empty", ""
         
         try:
-            # Load and transcribe
+            # Load and transcribe - allow Whisper to auto-detect language
             model = whisper.load_model("base")
-            result = model.transcribe(tmp_path_str, language="en")
+            result = model.transcribe(tmp_path_str)
             transcript = result.get("text", "").strip()
+            detected_lang = result.get("language", "unknown").lower()
             
             if not transcript:
-                return False, "No speech detected in audio file"
+                return False, "No speech detected in audio file", ""
             
-            return True, transcript
+            return True, transcript, detected_lang
         
         except Exception as e:
             error_msg = str(e).lower()
             if "no such file" in error_msg or "cannot find" in error_msg:
-                return False, f"File access error: {str(e)}"
+                return False, f"File access error: {str(e)}", ""
             else:
-                return False, f"Transcription failed: {str(e)}"
+                return False, f"Transcription failed: {str(e)}", ""
         
         finally:
             # Clean up - use try/except to avoid masking other errors
@@ -278,11 +279,182 @@ def transcribe_audio(audio_file) -> Tuple[bool, str]:
                 pass
     
     except Exception as e:
-        return False, f"Audio processing error: {str(e)}"
+        return False, f"Audio processing error: {str(e)}", ""
 
 # ============================================================================
-# ENHANCED SPEAKER DETECTION FUNCTIONS
+# MULTILINGUAL SUPPORT FUNCTIONS
 # ============================================================================
+
+def detect_language_from_transcript(transcript: str, whisper_detected_lang: str = "") -> Dict:
+    """
+    Detect language(s) in the transcript.
+    Uses Whisper's language detection plus keyword analysis.
+    
+    Returns dict with:
+    - detected_language: language name (e.g., "Hinglish", "Kanglish", "English")
+    - language_code: ISO code (e.g., "hi", "kn", "en")
+    - is_mixed: boolean indicating if multiple languages detected
+    - confidence: confidence level (high/medium/low)
+    """
+    
+    # Hindi keywords and patterns
+    hindi_keywords = [
+        "aaj", "kal", "kya", "kaise", "kyun", "kab", "kahaan", "kaun", "dekho", "bolo",
+        "nahi", "hai", "hain", "ho", "hun", "tha", "the", "thi", "tha", "thi",
+        "madbeku", "aata", "jata", "raha", "rahi", "aana", "jana", "dena",
+        "karna", "hona", "lena", "dalna", "samajhna", "bataana", "samajh", 
+        "bug", "fix", "release", "code", "feature", "functionality"
+    ]
+    
+    # Kannada keywords and patterns
+    kannada_keywords = [
+        "madbeku", "hege", "digu", "nodu", "heli", "aythu", "anu", "agalla",
+        "adakke", "keri", "nalige", "illi", "yake", "suma", "sumane", "agide",
+        "madbidya", "kodtha", "haakidya", "hacchu", "koota", "dyna", "adanna"
+    ]
+    
+    # Convert to lowercase for analysis
+    lower_text = transcript.lower()
+    
+    # Count keyword matches
+    hindi_count = sum(1 for keyword in hindi_keywords if keyword in lower_text)
+    kannada_count = sum(1 for keyword in kannada_keywords if keyword in lower_text)
+    
+    # Analyze Whisper's detection
+    whisper_lang_map = {
+        "en": ("English", "English"),
+        "hindi": ("Hindi", "Hindi"),
+        "hi": ("Hindi", "Hindi"),
+        "kannada": ("Kannada", "Kannada"),
+        "kn": ("Kannada", "Kannada"),
+    }
+    
+    # Determine dominant language
+    is_mixed = False
+    confidence = "low"
+    language_name = "English"
+    language_code = "en"
+    
+    # Check if Whisper detected mixed language
+    if whisper_detected_lang:
+        if whisper_detected_lang in whisper_lang_map:
+            language_name, language_code = whisper_lang_map[whisper_detected_lang]
+        
+        # Whisper returns 'en' for English
+        if whisper_detected_lang == "en":
+            language_name = "English"
+            language_code = "en"
+    
+    # Re-evaluate based on content analysis
+    total_keywords = hindi_count + kannada_count
+    
+    if total_keywords > 5:
+        # Significant non-English content detected
+        if hindi_count > kannada_count:
+            # Hinglish mix
+            language_name = "Hinglish"
+            language_code = "hi"
+            is_mixed = True
+            confidence = "high" if hindi_count > 10 else "medium"
+        elif kannada_count > hindi_count:
+            # Kanglish mix
+            language_name = "Kanglish"
+            language_code = "kn"
+            is_mixed = True
+            confidence = "high" if kannada_count > 10 else "medium"
+    elif total_keywords > 0:
+        # Some non-English detected
+        if hindi_count >= kannada_count:
+            language_name = "Hinglish"
+            language_code = "hi"
+            is_mixed = True
+            confidence = "medium"
+        else:
+            language_name = "Kanglish"
+            language_code = "kn"
+            is_mixed = True
+            confidence = "medium"
+    else:
+        # Mostly English
+        if whisper_detected_lang and whisper_detected_lang != "en":
+            # Trust Whisper if it detected non-English
+            pass
+        else:
+            language_name = "English"
+            language_code = "en"
+            is_mixed = False
+            confidence = "high"
+    
+    # Append language info to indicate mixed language
+    if is_mixed and language_code != "en":
+        display_lang = f"{language_name} ({language_code.upper()})"
+    else:
+        display_lang = language_name
+    
+    return {
+        "detected_language": display_lang,
+        "language_code": language_code,
+        "is_mixed": is_mixed,
+        "confidence": confidence,
+        "whisper_lang": whisper_detected_lang
+    }
+
+
+def normalize_transcript_to_english(transcript: str, language_info: Dict) -> str:
+    """
+    Normalize mixed-language transcript to clear English.
+    
+    Input: Mixed-language transcript (e.g., "Login bug fix madbeku before next release")
+    Output: Clean English transcript (e.g., "We need to fix the login bug before the next release")
+    
+    Uses Ollama for intelligent normalization while preserving meaning.
+    Fallback: if normalization fails, returns original transcript.
+    """
+    
+    # If already English or no language detection, return as-is
+    if not language_info.get("is_mixed") or language_info.get("language_code") == "en":
+        return transcript
+    
+    # If confidence is low, don't try to normalize - may lose information
+    if language_info.get("confidence") == "low":
+        return transcript
+    
+    try:
+        language_name = language_info.get("detected_language", "mixed language")
+        
+        normalization_prompt = f"""You are a professional meeting transcript normalizer.
+        
+Convert this {language_name} meeting transcript to clear, professional English.
+Preserve all technical terms, task names, and deadlines.
+Keep the same meaning but make sentences grammatically correct and clear.
+
+Mixed-language transcript:
+{transcript}
+
+Provide ONLY the normalized English transcript, no explanations."""
+        
+        try:
+            response = ollama.generate(
+                model=OLLAMA_MODEL,
+                prompt=normalization_prompt,
+                stream=False
+            )
+            normalized = response.get('response', '').strip()
+            
+            # Ensure we got actual content back
+            if normalized and len(normalized) > 10:
+                return normalized
+            else:
+                # Fallback to original if empty response
+                return transcript
+        
+        except Exception as e:
+            # Ollama error - return original to avoid data loss
+            return transcript
+    
+    except Exception as e:
+        # Any error during normalization - fall back to original
+        return transcript
 
 def extract_speaker_characteristics(audio_file) -> Tuple[int, Dict]:
     """
@@ -567,7 +739,7 @@ def preprocess_text(text: str) -> str:
     return cleaned
 
 def analyze_with_ollama(transcript: str) -> Dict:
-    """Analyze meeting and extract tasks - simplified approach"""
+    """Analyze meeting and extract tasks - improved multi-task extraction"""
     
     system_prompt = """You are a meeting analysis expert. Extract the key information."""
 
@@ -585,15 +757,34 @@ def analyze_with_ollama(transcript: str) -> Dict:
         )
         summary = summary_response['response'].strip()[:200]
         
-        # Now extract tasks - ask for a simpler format
-        tasks_prompt = f"""Extract tasks from this meeting. For each task, write on a new line:
-Task: [task name]
-Desc: [description]
-Priority: [High/Medium/Low]
-Team: [team name]
+        # Now extract tasks - improved prompt with explicit multi-task extraction
+        tasks_prompt = f"""Extract ALL actionable tasks from this meeting transcript.
+        
+CRITICAL INSTRUCTIONS:
+- Extract EVERY actionable item mentioned (bugs to fix, features to build, improvements, decisions, deadlines)
+- Do NOT merge multiple different tasks into one
+- List EVERY task you identify, even if there are many
+- Do NOT include general discussion or background information
+- Be thorough and complete
 
-Meeting:
-{transcript}"""
+For each task, use this EXACT format with numbered list:
+
+1. Task: [short clear task title]
+Description: [what specifically needs to be done]
+Priority: [High/Medium/Low]
+Team: [specific team name or Unknown]
+
+2. Task: [next task title]
+Description: [specific actions needed]
+Priority: [High/Medium/Low]
+Team: [team name or Unknown]
+
+Continue numbering for EVERY task. Format must be consistent.
+
+Meeting transcript to extract tasks from:
+{transcript}
+
+NOW EXTRACT AND LIST ALL TASKS:"""
 
         tasks_response = ollama.generate(
             model=OLLAMA_MODEL,
@@ -605,47 +796,122 @@ Meeting:
         tasks_text = tasks_response['response'].strip()
         tasks_list = []
         
-        # Parse tasks from response - look for Task: lines
+        # Improved parsing - handle numbered format and multiple tasks
+        lines = tasks_text.split('\n')
         current_task = {}
-        for line in tasks_text.split('\n'):
+        task_count = 0
+        
+        for i, line in enumerate(lines):
             line = line.strip()
             if not line:
-                if current_task and 'task_title' in current_task:
-                    tasks_list.append(current_task)
-                    current_task = {}
                 continue
-                
-            if line.lower().startswith('task:'):
-                if current_task and 'task_title' in current_task:
+            
+            # Look for numbered task start pattern: "1. Task:", "2. Task:", etc.
+            # More flexible - look for digits followed by Task:
+            is_task_line = False
+            for j in range(min(5, len(line))):
+                if line[j].isdigit():
+                    if 'Task:' in line[j:j+20]:
+                        is_task_line = True
+                        break
+            
+            if is_task_line or (line.lower().startswith('task:') and task_count == 0):
+                # Save previous task if it exists and is valid
+                if current_task and 'task_title' in current_task and current_task['task_title'].strip():
                     tasks_list.append(current_task)
-                current_task = {'task_title': line.replace('task:', '').strip()}
-            elif line.lower().startswith('desc:'):
-                current_task['description'] = line.replace('desc:', '').strip()
-            elif line.lower().startswith('priority:'):
-                priority = line.replace('priority:', '').strip().lower()
-                if priority in ['high', 'medium', 'low']:
-                    current_task['priority'] = priority.capitalize()
+                
+                # Extract task title from lines like "1. Task: Bug fix" or "Task: Bug fix"
+                if 'task:' in line.lower():
+                    task_part = line.split('Task:', 1)
+                    if len(task_part) <= 1:
+                        task_part = line.split('task:', 1)
+                    if len(task_part) > 1:
+                        task_title = task_part[1].strip()
+                        current_task = {'task_title': task_title}
+                        task_count += 1
+                    else:
+                        current_task = {}
                 else:
-                    current_task['priority'] = 'Medium'
-            elif line.lower().startswith('team:'):
-                current_task['team'] = line.replace('team:', '').strip()
+                    current_task = {}
+            
+            elif 'Description:' in line or 'description:' in line or 'Desc:' in line or 'desc:' in line:
+                if 'task_title' not in current_task:
+                    current_task['task_title'] = 'Action Item'
+                
+                # Handle description field
+                for sep in ['Description:', 'description:', 'Desc:', 'desc:']:
+                    if sep in line:
+                        desc_part = line.split(sep, 1)
+                        if len(desc_part) > 1:
+                            current_task['description'] = desc_part[1].strip()
+                        break
+            
+            elif 'Priority:' in line or 'priority:' in line:
+                if 'task_title' not in current_task:
+                    current_task['task_title'] = 'Action Item'
+                
+                # Handle priority field
+                for sep in ['Priority:', 'priority:']:
+                    if sep in line:
+                        priority_part = line.split(sep, 1)
+                        if len(priority_part) > 1:
+                            priority_str = priority_part[1].strip().lower()
+                            # Normalize priority
+                            if any(x in priority_str for x in ['high', 'urgent', 'critical']):
+                                current_task['priority'] = 'High'
+                            elif any(x in priority_str for x in ['low', 'minor']):
+                                current_task['priority'] = 'Low'
+                            elif 'medium' in priority_str or 'normal' in priority_str:
+                                current_task['priority'] = 'Medium'
+                            else:
+                                current_task['priority'] = 'Medium'
+                        break
+            
+            elif 'Team:' in line or 'team:' in line:
+                if 'task_title' not in current_task:
+                    current_task['task_title'] = 'Action Item'
+                
+                # Handle team field
+                for sep in ['Team:', 'team:']:
+                    if sep in line:
+                        team_part = line.split(sep, 1)
+                        if len(team_part) > 1:
+                            team_name = team_part[1].strip()
+                            if team_name and team_name.lower() != 'none':
+                                current_task['team'] = team_name
+                        break
         
-        # Add last task if exists
-        if current_task and 'task_title' in current_task:
+        # Add last task if it exists and is valid
+        if current_task and 'task_title' in current_task and current_task['task_title'].strip():
             tasks_list.append(current_task)
         
-        # Fill in missing fields with defaults
+        # Post-process: Fill in missing fields and validate tasks
+        final_tasks = []
         for task in tasks_list:
-            if 'description' not in task:
-                task['description'] = 'No description'
-            if 'priority' not in task:
-                task['priority'] = 'Medium'
-            if 'team' not in task:
-                task['team'] = 'Unknown'
+            if task.get('task_title', '').strip() and len(task.get('task_title', '')) > 2:
+                task_title = task.get('task_title', '').strip()
+                # Avoid extracting metadata as task
+                if not any(x in task_title.lower() for x in ['list all tasks', 'extract all', 'transcript']):
+                    final_task = {
+                        'task_title': task_title[:100],  # Cap title length
+                        'description': task.get('description', 'Action item from meeting').strip()[:300],
+                        'priority': task.get('priority', 'Medium'),
+                        'team': task.get('team', 'Unknown')
+                    }
+                    final_tasks.append(final_task)
+        
+        # Ensure minimum quality - if no tasks extracted from substantial transcript, add default
+        if not final_tasks and len(transcript) > 100:
+            final_tasks = [{
+                'task_title': 'Review and prioritize discussion items',
+                'description': 'Review the meeting transcript to identify and prioritize actionable items',
+                'priority': 'Medium',
+                'team': 'Unknown'
+            }]
         
         return {
             "meeting_summary": summary if summary else "Meeting analyzed",
-            "tasks": tasks_list
+            "tasks": final_tasks
         }
     
     except Exception as e:
@@ -727,6 +993,12 @@ if "speaker_count" not in st.session_state:
 
 if "speaker_characteristics" not in st.session_state:
     st.session_state.speaker_characteristics = {}
+
+if "detected_language" not in st.session_state:
+    st.session_state.detected_language = {"detected_language": "English", "is_mixed": False, "confidence": "high", "language_code": "en"}
+
+if "normalized_transcript" not in st.session_state:
+    st.session_state.normalized_transcript = ""
 
 
 
@@ -887,13 +1159,13 @@ elif st.session_state.workflow_step == "transcribing":
             st.rerun()
     else:
         # Transcription step
-        st.markdown("#### Step 1: Converting audio to text...")
+        st.markdown("#### Step 1: Converting audio to text with multilingual support...")
         progress_container = st.container()
         
         with progress_container:
             progress_bar = st.progress(20, text="Loading Whisper model...")
             
-            success, result = transcribe_audio(st.session_state.audio_file)
+            success, result, detected_lang_code = transcribe_audio(st.session_state.audio_file)
             
             progress_bar.progress(60, text="Transcription complete...")
             
@@ -909,6 +1181,18 @@ elif st.session_state.workflow_step == "transcribing":
             # Store transcript from audio
             st.session_state.transcript = result
             
+            progress_bar.progress(70, text="Detecting language...")
+            
+            # Detect language in the transcript
+            language_info = detect_language_from_transcript(result, detected_lang_code)
+            st.session_state.detected_language = language_info
+            
+            progress_bar.progress(75, text="Normalizing to English...")
+            
+            # Normalize transcript to English if mixed language
+            normalized = normalize_transcript_to_english(result, language_info)
+            st.session_state.normalized_transcript = normalized
+            
             progress_bar.progress(80, text="Analyzing speaker characteristics...")
         
         # Enhanced speaker detection step
@@ -921,34 +1205,65 @@ elif st.session_state.workflow_step == "transcribing":
             st.session_state.speaker_count = detected_speakers
             st.session_state.speaker_characteristics = characteristics
             
+            # Use normalized transcript for speaker detection
+            transcript_for_speakers = st.session_state.normalized_transcript if st.session_state.normalized_transcript else result
+            
             # Get speaker-labeled transcript
-            labeled_transcript = detect_speakers(st.session_state.audio_file, result, num_speakers=detected_speakers)
+            labeled_transcript = detect_speakers(st.session_state.audio_file, transcript_for_speakers, num_speakers=detected_speakers)
             
             progress_bar.progress(100, text="Complete!")
             st.empty()  # Clear progress bar
         
-        # Display speaker detection results
+        # Display language detection results
         st.markdown("---")
-        st.markdown("### Speaker Detection Results")
+        st.markdown("### Language Detection Results")
         
-        # Show speaker count as prominent metric
-        col1, col2 = st.columns([0.3, 0.7])
+        # Show detected language as prominent metric
+        col1, col2, col3 = st.columns([0.33, 0.33, 0.34])
+        
         with col1:
-            st.markdown(f'<div class="metric-box"><div class="metric-value">{detected_speakers}</div><div class="metric-label">Speakers Detected</div></div>', 
+            lang_display = st.session_state.detected_language.get("detected_language", "Unknown")
+            st.markdown(f'<div class="metric-box"><div class="metric-label">Detected Language</div><div class="metric-value" style="font-size:1.3rem;">{lang_display}</div></div>', 
                        unsafe_allow_html=True)
         
-        # Show detected speaker transcript
         with col2:
-            st.markdown(f"**Format:** Speaker-labeled conversation")
-            if st.session_state.speaker_characteristics:
-                duration = st.session_state.speaker_characteristics.get('audio_duration_s', 0)
-                if duration > 0:
-                    st.caption(f"Audio duration: {duration:.1f} seconds")
+            speaker_count = st.session_state.speaker_count
+            st.markdown(f'<div class="metric-box"><div class="metric-label">Speakers</div><div class="metric-value" style="font-size:1.3rem;">{speaker_count}</div></div>', 
+                       unsafe_allow_html=True)
+        
+        with col3:
+            confidence = st.session_state.detected_language.get("confidence", "low").capitalize()
+            st.markdown(f'<div class="metric-box"><div class="metric-label">Confidence</div><div class="metric-value" style="font-size:1.3rem;">{confidence}</div></div>', 
+                       unsafe_allow_html=True)
         
         st.markdown("---")
-        st.markdown("#### Detected Conversation")
         
-        with st.expander("View Speaker-Labeled Transcript", expanded=True):
+        # Show transcripts
+        st.markdown("#### Transcripts")
+        
+        # Show normalized transcript (main view)
+        with st.expander("View Normalized English Transcript", expanded=True):
+            st.text_area(
+                "Normalized transcript (used for analysis):",
+                value=st.session_state.normalized_transcript,
+                height=350,
+                disabled=True,
+                label_visibility="collapsed"
+            )
+        
+        # Show original if mixed language
+        if st.session_state.detected_language.get("is_mixed"):
+            with st.expander("View Original Mixed-Language Transcript", expanded=False):
+                st.text_area(
+                    "Original transcript:",
+                    value=result,
+                    height=250,
+                    disabled=True,
+                    label_visibility="collapsed"
+                )
+        
+        # Show speaker-labeled transcript
+        with st.expander("View Speaker-Labeled Conversation", expanded=False):
             st.text_area(
                 "Speaker-labeled conversation:",
                 value=labeled_transcript,
@@ -979,8 +1294,11 @@ elif st.session_state.workflow_step == "transcribing":
 elif st.session_state.workflow_step == "analyzing":
     st.markdown("<h2>Analyzing Your Meeting</h2>", unsafe_allow_html=True)
     
+    # Use normalized transcript for analysis if available
+    transcript_for_analysis = st.session_state.normalized_transcript if st.session_state.normalized_transcript else st.session_state.transcript
+    
     with st.spinner("Processing transcript with AI..."):
-        preprocessed = preprocess_text(st.session_state.transcript)
+        preprocessed = preprocess_text(transcript_for_analysis)
         analysis = analyze_with_ollama(preprocessed)
         st.session_state.analysis = analysis
     
