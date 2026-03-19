@@ -191,62 +191,94 @@ def preprocess_text(text: str) -> str:
 
 def analyze_with_ollama(transcript: str) -> Dict:
     """Analyze meeting and extract tasks"""
-    system_prompt = """You are an expert at analyzing engineering meetings and extracting actionable tasks.
-Your response MUST be ONLY a valid JSON object with no other text or markdown.
-Do not include code fences, explanations, or anything else."""
+    
+    # Step 1: Get meeting summary
+    summary_prompt = f"""Summarize this meeting in 2-3 sentences:
 
-    user_prompt = f"""Analyze this meeting transcript and extract tasks. 
-Return ONLY this JSON structure with no markdown or extra text:
-{{
-    "meeting_summary": "2-3 sentence summary of the meeting",
-    "tasks": [
-        {{
-            "task_title": "brief task title",
-            "description": "1-2 sentence description",
-            "priority": "High or Medium or Low",
-            "team": "team name or Unknown"
-        }}
-    ]
-}}
+{transcript}
+
+Summary:"""
+    
+    try:
+        summary_response = ollama.generate(
+            model=OLLAMA_MODEL,
+            prompt=summary_prompt,
+            stream=False
+        )
+        meeting_summary = summary_response['response'].strip()
+    except Exception as e:
+        meeting_summary = f"Could not generate summary: {str(e)}"
+    
+    # Step 2: Extract tasks - use numbered list format which is more reliable
+    tasks = []
+    extract_prompt = f"""Your task is to extract action items from a meeting transcript.
+List each action item as a numbered item. Be specific about what needs to be done.
 
 Meeting transcript:
-{transcript}"""
+{transcript}
 
+Action items needed:"""
+    
     try:
-        response = ollama.generate(
+        tasks_response = ollama.generate(
             model=OLLAMA_MODEL,
-            prompt=user_prompt,
-            stream=False,
-            system=system_prompt
+            prompt=extract_prompt,
+            stream=False
         )
+        tasks_text = tasks_response['response'].strip()
         
-        response_text = response['response'].strip()
+        # Parse numbered list or bullet list
+        task_lines = []
+        for line in tasks_text.split('\n'):
+            line = line.strip()
+            # Skip empty lines and headers
+            if not line or line.lower().startswith('action') or line.lower().startswith('task') or '---' in line:
+                continue
+            
+            # Remove numbering (1. 2. etc) and bullets (- *)
+            cleaned_line = line
+            if line and (line[0].isdigit() or line.startswith('-') or line.startswith('*')):
+                # Remove leading number/bullet
+                for i, char in enumerate(line):
+                    if char.isalpha():
+                        cleaned_line = line[i:].strip()
+                        break
+            
+            if cleaned_line and len(cleaned_line) > 3:
+                task_lines.append(cleaned_line)
         
-        # Extract JSON from response
-        json_start = response_text.find('{')
-        json_end = response_text.rfind('}') + 1
-        
-        if json_start != -1 and json_end > json_start:
-            json_str = response_text[json_start:json_end]
-            try:
-                return json.loads(json_str)
-            except json.JSONDecodeError:
-                return {
-                    "meeting_summary": response_text[:300],
-                    "tasks": []
-                }
-        else:
-            return {
-                "meeting_summary": response_text[:300] if response_text else "Could not parse response",
-                "tasks": []
-            }
+        # Create task objects from extracted lines
+        for task_title in task_lines:
+            if task_title:
+                # Try to infer priority from keywords
+                priority = "Medium"
+                priority_lower = task_title.lower()
+                if any(word in priority_lower for word in ['urgent', 'asap', 'critical', 'high', 'important', 'immediately']):
+                    priority = "High"
+                elif any(word in priority_lower for word in ['soon', 'next', 'plan']):
+                    priority = "Medium"
+                elif any(word in priority_lower for word in ['later', 'optional', 'someday', 'low']):
+                    priority = "Low"
+                
+                tasks.append({
+                    "task_title": task_title[:100],  # Limit title length
+                    "description": task_title,
+                    "priority": priority,
+                    "team": "Unknown"
+                })
     
     except Exception as e:
-        return {"meeting_summary": f"Analysis failed: {str(e)}", "tasks": []}
+        print(f"Error extracting tasks: {str(e)}")
+        tasks = []
+    
+    return {
+        "meeting_summary": meeting_summary,
+        "tasks": tasks
+    }
 
 def create_github_issue(repo_name: str, task_title: str, description: str, 
-                       summary: str, priority: str) -> Tuple[bool, str]:
-    """Create GitHub issue from task"""
+                       summary: str, priority: str, assignees: List[str] = None) -> Tuple[bool, str]:
+    """Create GitHub issue from task with optional assignees"""
     if not GITHUB_TOKEN:
         return False, "GitHub token not configured"
     
@@ -265,10 +297,31 @@ def create_github_issue(repo_name: str, task_title: str, description: str,
 
 *Created by Meeting to Action System*"""
         
+        # Prepare assignees - convert to lowercase for GitHub usernames
+        assignee_list = []
+        if assignees:
+            for assignee in assignees:
+                if assignee and assignee.strip():
+                    assignee_list.append(assignee.strip().lower())
+        
+        # Create issue without assignees first (as assignment might fail if user doesn't exist)
         issue = repo.create_issue(
             title=f"[{priority[0]}] {task_title}",
             body=issue_body
         )
+        
+        # Try to assign users if provided
+        if assignee_list:
+            try:
+                issue.edit(assignees=assignee_list)
+                issue_url = f"{issue.html_url}"
+                assignee_text = f" (assigned to: {', '.join(assignee_list)})"
+            except Exception as assign_error:
+                # If assignment fails, still return success but note assignment failed
+                issue_url = f"{issue.html_url}"
+                assignee_text = f" (assignment failed: {str(assign_error)[:50]})"
+            
+            return True, f"Issue created: {issue_url}{assignee_text}"
         
         return True, f"Issue created: {issue.html_url}"
     
@@ -516,7 +569,7 @@ elif st.session_state.workflow_step == "export":
             st.session_state.tasks_to_export = {i: True for i in range(len(tasks))}
         
         # Display tasks with checkboxes
-        cols = st.columns([0.05, 0.35, 0.35, 0.15, 0.1])
+        cols = st.columns([0.05, 0.25, 0.25, 0.15, 0.15, 0.15])
         with cols[0]:
             st.markdown("**✓**")
         with cols[1]:
@@ -527,11 +580,17 @@ elif st.session_state.workflow_step == "export":
             st.markdown("**Priority**")
         with cols[4]:
             st.markdown("**Team**")
+        with cols[5]:
+            st.markdown("**Assignees**")
         
         st.markdown("---")
         
+        # Initialize assignees storage if needed
+        if "task_assignees" not in st.session_state:
+            st.session_state.task_assignees = {i: "" for i in range(len(tasks))}
+        
         for idx, task in enumerate(tasks):
-            cols = st.columns([0.05, 0.35, 0.35, 0.15, 0.1])
+            cols = st.columns([0.05, 0.25, 0.25, 0.15, 0.15, 0.15])
             
             with cols[0]:
                 st.session_state.tasks_to_export[idx] = st.checkbox(
@@ -545,7 +604,7 @@ elif st.session_state.workflow_step == "export":
             
             with cols[2]:
                 desc = task.get('description', '')
-                st.caption(desc[:40] + "..." if len(desc) > 40 else desc)
+                st.caption(desc[:30] + "..." if len(desc) > 30 else desc)
             
             with cols[3]:
                 st.markdown(get_priority_badge(task.get('priority', 'Medium')), 
@@ -553,6 +612,15 @@ elif st.session_state.workflow_step == "export":
             
             with cols[4]:
                 st.caption(task.get('team', 'Unknown'))
+            
+            with cols[5]:
+                st.session_state.task_assignees[idx] = st.text_input(
+                    f"Assignees for task {idx}",
+                    value=st.session_state.task_assignees.get(idx, ""),
+                    placeholder="username1, username2",
+                    label_visibility="collapsed",
+                    key=f"assignee_{idx}"
+                )
         
         st.markdown("---")
         
@@ -586,17 +654,27 @@ elif st.session_state.workflow_step == "export":
                                   if st.session_state.tasks_to_export.get(i, False)]
                 
                 for idx, task in enumerate(tasks_to_create, 1):
+                    # Get assignees for this task
+                    task_idx = next((i for i, t in enumerate(tasks) if t == task), 0)
+                    assignee_str = st.session_state.task_assignees.get(task_idx, "")
+                    assignees = [a.strip() for a in assignee_str.split(",") if a.strip()] if assignee_str else []
+                    
                     success, msg = create_github_issue(
                         st.session_state.github_repo,
                         task.get('task_title', 'Task'),
                         task.get('description', ''),
                         summary,
-                        task.get('priority', 'Medium')
+                        task.get('priority', 'Medium'),
+                        assignees=assignees
                     )
                     
                     if success:
                         created += 1
-                        st.success(f"✓ {task.get('task_title')}")
+                        task_name = task.get('task_title', 'Task')
+                        if assignees:
+                            st.success(f"✓ {task_name} → {', '.join(assignees)}")
+                        else:
+                            st.success(f"✓ {task_name}")
                     else:
                         failed += 1
                         st.error(f"✗ {task.get('task_title')}")
@@ -630,6 +708,7 @@ elif st.session_state.workflow_step == "export":
                     st.session_state.transcript = ""
                     st.session_state.analysis = None
                     st.session_state.tasks_to_export = {}
+                    st.session_state.task_assignees = {}
                     st.rerun()
 
 # ============================================================================
