@@ -29,6 +29,7 @@ Results Dashboard (Streamlit)
 - **Smart Preprocessing**: spaCy cleans and structures text for analysis
 - **AI Analysis**: Claude Haiku analyzes meetings and extracts tasks
 - **GitHub Integration**: Automatically create issues from extracted tasks
+- **Jira Integration**: Optionally create Jira tickets from the same extracted tasks
 - **Clean Dashboard**: Streamlit UI displays summaries, tasks, and statuses
 - **Structured Output**: All tasks exported as JSON with metadata
 
@@ -102,6 +103,10 @@ Edit `.env` and add:
 ```env
 ANTHROPIC_API_KEY=your_key_here
 GITHUB_TOKEN=your_token_here  # Optional
+JIRA_URL=your_jira_url_here  # Optional
+JIRA_EMAIL=your_jira_email_here  # Optional
+JIRA_API_TOKEN=your_jira_api_token_here  # Optional
+JIRA_PROJECT_KEY=your_jira_project_key_here  # Optional
 ```
 
 #### Getting API Keys

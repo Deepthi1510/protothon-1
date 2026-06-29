@@ -5,14 +5,12 @@ Converts meeting transcripts into actionable tasks using Ollama
 
 import os
 import json
-import re
 from typing import Tuple, List, Dict
-from datetime import datetime, timedelta
 
 import streamlit as st
 import ollama
 from github import Github, GithubException
-from jira import JIRA
+from jira import JIRA, JIRAError
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -180,8 +178,8 @@ OLLAMA_MODEL = "phi"
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 JIRA_URL = os.getenv("JIRA_URL")
 JIRA_API_TOKEN = os.getenv("JIRA_API_TOKEN")
+JIRA_PROJECT_KEY = os.getenv("JIRA_PROJECT_KEY")
 JIRA_EMAIL = os.getenv("JIRA_EMAIL")
-JIRA_PROJECT_KEY = os.getenv("JIRA_PROJECT_KEY", "DUO")
 
 def check_ollama_available():
     """Check if Ollama service is running"""
@@ -191,287 +189,75 @@ def check_ollama_available():
     except:
         return False
 
-def extract_team_from_context(text: str, task_title: str) -> str:
-    """Extract team name from context clues in transcript and task"""
-    team_keywords = {
-        "design": ["design", "figma", "mockup", "visual"],
-        "data": ["analytics", "ml", "machine learning", "ai", "data"],
-        "mobile": ["mobile", "ios", "android"],
-        "qa": ["qa", "test", "testing", "quality", "bug", "unittest"],
-        "devops": ["devops", "deployment", "deploy", "infra", "infrastructure", "docker", "kubernetes", "k8s", "aws", "cloud"],
-        "frontend": ["frontend", "ui", "ux", "web", "react", "vue", "angular", "interface"],
-        "backend": ["backend", "api", "database", "db", "server", "service"]
-    }
-    
-    task_lower = task_title.lower()
-    text_lower = text.lower()
-    
-    # First priority: check task title directly
-    for team, keywords in team_keywords.items():
-        for keyword in keywords:
-            if keyword in task_lower:
-                return team.title()
-    
-    # Second priority: check broader context
-    for team, keywords in team_keywords.items():
-        for keyword in keywords:
-            if keyword in text_lower:
-                return team.title()
-    
-    return "Unknown"
-
-def extract_deadline_from_task(task_title: str, transcript: str) -> str:
-    """Extract deadline/timeframe from task"""
-    combined_text = (task_title + " " + transcript).lower()
-    
-    # Check for specific dates (Month Day format like "March 25")
-    date_pattern = r'\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}(?:\s*,?\s*\d{4})?\b'
-    match = re.search(date_pattern, combined_text)
-    if match:
-        return f"By {match.group(0).title()}"
-    
-    # Check for days of week (with context of "by" or "until")
-    days_pattern = r'\b(?:by|until|before|by\s+)(?:the\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b'
-    match = re.search(days_pattern, combined_text)
-    if match:
-        day = match.group(1).title()
-        return f"By {day}"
-    
-    # Check for relative timeframes
-    if re.search(r'\b(?:within|in)\s+(\d+)\s+(days?|weeks?|hours?)\b', combined_text):
-        match = re.search(r'\b(?:within|in)\s+(\d+)\s+(days?|weeks?|hours?)\b', combined_text)
-        if match:
-            return f"Within {match.group(1)} {match.group(2)}"
-    
-    # Check for "end of week/month"
-    if re.search(r'\b(?:by|at|end of|eow)\s+(?:the\s+end\s+of)?\s*(week|month|year)\b', combined_text):
-        match = re.search(r'\b(?:by|at|end of|eow)\s+(?:the\s+end\s+of)?\s*(week|month|year)\b', combined_text)
-        if match:
-            return f"By end of {match.group(1).title()}"
-    
-    # Check for urgency/ASAP indicators
-    if re.search(r'\b(?:urgent|asap|immediately|today|tomorrow|tonight)\b', combined_text):
-        if re.search(r'\btoday\b', combined_text):
-            return "By Today"
-        elif re.search(r'\btomorrow\b', combined_text):
-            return "By Tomorrow"
-        elif re.search(r'\btonight\b', combined_text):
-            return "By Tonight"
-        else:
-            return "ASAP"
-    
-    return "No deadline mentioned"
-
-def detect_task_dependencies(task_title: str, all_tasks: List[str], transcript: str) -> str:
-    """Detect if this task depends on other tasks"""
-    task_lower = task_title.lower()
-    transcript_lower = transcript.lower()
-    
-    # Dependency keywords with context
-    dependency_keywords = [
-        "after", "once", "depends on", "following", "then", "next",
-        "before", "first", "later", "when"
-    ]
-    
-    # Check if this task mentions dependency keywords
-    for keyword in dependency_keywords:
-        pattern = rf'\b{keyword}\b\s+(?:the\s+)?(?:task\s+)?(.+?)(?:\.|,|;|and|then|or|$)'
-        if re.search(pattern, task_lower, re.IGNORECASE):
-            match = re.search(pattern, task_lower, re.IGNORECASE)
-            if match:
-                dependency_text = match.group(1).strip()
-                # Check if dependency text matches any existing task
-                for other_task in all_tasks:
-                    if other_task.lower() != task_lower and len(dependency_text) > 2:
-                        if dependency_text in other_task.lower() or other_task.lower() in dependency_text:
-                            return other_task[:80]
-    
-    # Check broader transcript context for mentioned prerequisites
-    lines_with_keyword = []
-    for keyword in dependency_keywords:
-        if re.search(rf'\b{keyword}\b', transcript_lower):
-            lines_with_keyword.append(keyword)
-    
-    if lines_with_keyword and any(term in task_lower for term in ["deploy", "deploy to", "release"]):
-        # Deployment tasks often depend on testing
-        for other_task in all_tasks:
-            if any(test_word in other_task.lower() for test_word in ["test", "unit", "qa", "validate"]):
-                return other_task[:80]
-    
-    return "None"
-
 def preprocess_text(text: str) -> str:
     """Clean and preprocess text"""
     cleaned = " ".join(text.split())
     return cleaned
 
-def is_valid_task(text: str) -> bool:
-    """Validate if extracted line is actually a task, not hallucination"""
-    if not text or len(text.strip()) < 4:
-        return False
-    
-    text_lower = text.lower().strip()
-    
-    # ONLY filter obvious hallucinations - be very conservative!
-    # Remove "the", "and", "or", "but" - these are in legitimate tasks too
-    obvious_hallucinations = [
-        "if ", "given", "question:", "what ", "how ", "why ",
-        "notes:", "summary:", "note that", "remember:",
-        "based on", "according to", "these rules", "the rules",
-        "guidelines", "requirements", "constraints",
-    ]
-    
-    for flag in obvious_hallucinations:
-        if text_lower.startswith(flag):
-            return False
-    
-    # Only filter if clearly contains hallucination words with spaces
-    if " rule " in text_lower or " constraint " in text_lower:
-        if len(text_lower) < 50:  # Short hallucinations like just "rule" or "constraint"
-            return False
-    
-    # RED FLAGS: Ends with question mark - definitely not a task
-    if text_lower.endswith("?"):
-        return False
-    
-    # Don't require action verbs - just use basic heuristics
-    # Tasks are usually 3+ words and don't look like questions/statements
-    word_count = len(text.split())
-    
-    if word_count < 2:
-        return False
-    
-    return True
-
 def analyze_with_ollama(transcript: str) -> Dict:
     """Analyze meeting and extract tasks"""
-    
-    # Step 1: Get meeting summary
-    summary_prompt = f"""Summarize this meeting in 2-3 sentences:
+    system_prompt = """You are an expert at analyzing engineering meetings and extracting actionable tasks.
+Your response MUST be ONLY a valid JSON object with no other text or markdown.
+Do not include code fences, explanations, or anything else."""
 
-{transcript}
+    user_prompt = f"""Analyze this meeting transcript and extract tasks. 
+Return ONLY this JSON structure with no markdown or extra text:
+{{
+    "meeting_summary": "2-3 sentence summary of the meeting",
+    "tasks": [
+        {{
+            "task_title": "brief task title",
+            "description": "1-2 sentence description",
+            "priority": "High or Medium or Low",
+            "team": "team name or Unknown"
+        }}
+    ]
+}}
 
-Summary:"""
-    
+Meeting transcript:
+{transcript}"""
+
     try:
-        summary_response = ollama.generate(
+        response = ollama.generate(
             model=OLLAMA_MODEL,
-            prompt=summary_prompt,
-            stream=False
+            prompt=user_prompt,
+            stream=False,
+            system=system_prompt
         )
-        meeting_summary = summary_response['response'].strip()
-    except Exception as e:
-        meeting_summary = f"Could not generate summary: {str(e)}"
-    
-    # Step 2: Extract tasks with STRICT INSTRUCTIONS
-    tasks = []
-    extract_prompt = f"""Extract ONLY action items and tasks from this meeting.
-
-IMPORTANT RULES:
-- Extract ONLY tasks that are ACTIONS to be done
-- Do NOT extract rules, constraints, questions, or explanations
-- Do NOT extract "if...then" statements or guidelines
-- Do NOT extract "based on" or "according to" statements
-- Each line should be a clear ACTION that someone needs to do
-
-Meeting:
-{transcript}
-
-List only REAL ACTION ITEMS (one per line):"""
-    
-    try:
-        tasks_response = ollama.generate(
-            model=OLLAMA_MODEL,
-            prompt=extract_prompt,
-            stream=False
-        )
-        tasks_text = tasks_response['response'].strip()
         
-        # Debug: print raw response
-        print(f"DEBUG - Raw LLM response:\n{tasks_text}\n---")
+        response_text = response['response'].strip()
         
-        # Parse tasks with STRICT VALIDATION
-        task_lines = []
-        for line in tasks_text.split('\n'):
-            line = line.strip()
-            
-            # Skip empty lines and headers
-            if not line or line.lower().startswith('task') or '---' in line or line.lower().startswith('meeting'):
-                continue
-            
-            # Remove common prefixes but be more flexible
-            cleaned_line = line
-            
-            # Handle numbered lists (1. 2. etc)
-            if line and line[0].isdigit():
-                period_idx = line.find('.')
-                if period_idx > 0 and period_idx < 3:
-                    cleaned_line = line[period_idx+1:].strip()
-            # Handle bullet points (-, *, •)
-            elif line and line[0] in ['-', '*', '•']:
-                cleaned_line = line[1:].strip()
-            
-            # Clean up any remaining prefixes like "- " at the start
-            cleaned_line = cleaned_line.lstrip('- ')
-            
-            # Only add lines that pass validation
-            if cleaned_line and len(cleaned_line) > 3 and len(cleaned_line) < 200:
-                # Remove any explanation in parentheses or after "because"
-                cleaned_line = cleaned_line.split('(')[0].split(' because ')[0].split(' to ')[0].strip()
-                
-                # Final length check after cleanup
-                if cleaned_line and len(cleaned_line) > 3:
-                    # CRITICAL: Validate that this is actually a task, not hallucination
-                    if is_valid_task(cleaned_line):
-                        task_lines.append(cleaned_line)
+        # Extract JSON from response
+        json_start = response_text.find('{')
+        json_end = response_text.rfind('}') + 1
         
-        print(f"DEBUG - Extracted {len(task_lines)} valid tasks (after filtering hallucinations): {task_lines}")
-        
-        # Create task objects from extracted lines with enhanced intelligence
-        for task_title in task_lines:
-            if task_title and len(task_title) > 3 and is_valid_task(task_title):
-                # Try to infer priority from keywords
-                priority = "Medium"
-                priority_lower = task_title.lower()
-                if any(word in priority_lower for word in ['urgent', 'asap', 'critical', 'high', 'important', 'immediately', 'emergency']):
-                    priority = "High"
-                elif any(word in priority_lower for word in ['soon', 'next', 'priorit']):
-                    priority = "Medium"
-                elif any(word in priority_lower for word in ['later', 'optional', 'someday', 'low', 'eventually']):
-                    priority = "Low"
-                
-                # Extract team from context
-                team = extract_team_from_context(transcript, task_title)
-                
-                # Extract deadline
-                deadline = extract_deadline_from_task(task_title, transcript)
-                
-                # Detect task dependencies (pass all task lines for matching)
-                depends_on = detect_task_dependencies(task_title, task_lines, transcript)
-                
-                tasks.append({
-                    "task_title": task_title[:100],
-                    "description": task_title,
-                    "priority": priority,
-                    "team": team,
-                    "deadline": deadline,
-                    "depends_on": depends_on
-                })
+        if json_start != -1 and json_end > json_start:
+            json_str = response_text[json_start:json_end]
+            try:
+                return json.loads(json_str)
+            except json.JSONDecodeError:
+                return {
+                    "meeting_summary": response_text[:300],
+                    "tasks": []
+                }
+        else:
+            return {
+                "meeting_summary": response_text[:300] if response_text else "Could not parse response",
+                "tasks": []
+            }
     
     except Exception as e:
-        print(f"Error extracting tasks: {str(e)}")
-        tasks = []
-    
-    return {
-        "meeting_summary": meeting_summary,
-        "tasks": tasks
-    }
+        return {"meeting_summary": f"Analysis failed: {str(e)}", "tasks": []}
 
 def create_github_issue(repo_name: str, task_title: str, description: str, 
                        summary: str, priority: str, assignees: List[str] = None) -> Tuple[bool, str]:
     """Create GitHub issue from task with optional assignees"""
     if not GITHUB_TOKEN:
         return False, "GitHub token not configured"
+
+    repo_name = repo_name.strip()
+    if "/" not in repo_name:
+        return False, "Repository must be in owner/repo format"
     
     try:
         g = Github(GITHUB_TOKEN)
@@ -516,57 +302,39 @@ def create_github_issue(repo_name: str, task_title: str, description: str,
         
         return True, f"Issue created: {issue.html_url}"
     
+    except GithubException as e:
+        return False, f"GitHub error: {getattr(e, 'data', str(e))}"
     except Exception as e:
         return False, f"Error: {str(e)}"
 
-def create_jira_issue(task_title: str, description: str, summary: str, 
-                       priority: str, team: str = "Unknown") -> Tuple[bool, str]:
+
+def create_jira_issue(task_title: str, description: str, summary: str, priority: str) -> Tuple[bool, str]:
     """Create Jira issue from task"""
-    if not JIRA_URL or not JIRA_API_TOKEN or not JIRA_EMAIL or not JIRA_PROJECT_KEY:
-        missing = []
-        if not JIRA_URL: missing.append("JIRA_URL")
-        if not JIRA_API_TOKEN: missing.append("JIRA_API_TOKEN")
-        if not JIRA_EMAIL: missing.append("JIRA_EMAIL")
-        if not JIRA_PROJECT_KEY: missing.append("JIRA_PROJECT_KEY")
-        return False, f"Jira credentials not configured. Missing: {', '.join(missing)}"
-    
+    if not all([JIRA_URL, JIRA_API_TOKEN, JIRA_PROJECT_KEY, JIRA_EMAIL]):
+        return False, "Jira configuration is incomplete"
+
     try:
-        # Debug: Print what we're about to use
-        print(f"DEBUG - JIRA_URL: {JIRA_URL}")
-        print(f"DEBUG - JIRA_EMAIL: {JIRA_EMAIL}")
-        print(f"DEBUG - JIRA_PROJECT_KEY: {JIRA_PROJECT_KEY}")
-        print(f"DEBUG - JIRA_PROJECT_KEY type: {type(JIRA_PROJECT_KEY)}")
-        
-        # Connect to Jira
-        jira = JIRA(
-            server=JIRA_URL,
-            basic_auth=(JIRA_EMAIL, JIRA_API_TOKEN)
+        jira_client = JIRA(server=JIRA_URL, basic_auth=(JIRA_EMAIL, JIRA_API_TOKEN))
+        issue = jira_client.create_issue(
+            fields={
+                "project": {"key": JIRA_PROJECT_KEY},
+                "summary": f"[{priority[0]}] {task_title}",
+                "description": (
+                    f"Priority: {priority}\n\n"
+                    f"Description:\n{description}\n\n"
+                    f"Meeting Context:\n{summary}\n\n"
+                    f"Created by Meeting to Action System"
+                ),
+                "issuetype": {"name": "Task"},
+            }
         )
-        
-        # Map priority to Jira priority
-        jira_priority = {
-            "High": "High",
-            "Medium": "Medium",
-            "Low": "Low"
-        }.get(priority, "Medium")
-        
-        # Create issue
-        issue_dict = {
-            'project': {'key': JIRA_PROJECT_KEY},
-            'summary': task_title[:100],
-            'description': f"{description}\n\n---\n**Meeting Context:**\n{summary}\n\n**Team:** {team}",
-            'issuetype': {'name': 'Task'},
-            'priority': {'name': jira_priority}
-        }
-        
-        print(f"DEBUG - Issue dict: {issue_dict}")
-        
-        issue = jira.create_issue(fields=issue_dict)
-        
-        return True, f"Issue created: {JIRA_URL.rstrip('/')}/browse/{issue.key}"
-    
-    except Exception as e:
+
+        return True, f"Issue created: {issue.key}"
+
+    except JIRAError as e:
         return False, f"Jira error: {str(e)}"
+    except Exception as e:
+        return False, f"Error: {str(e)}"
 
 def get_priority_badge(priority: str) -> str:
     """Return HTML badge for priority"""
@@ -598,7 +366,7 @@ if "github_enabled" not in st.session_state:
     st.session_state.github_enabled = GITHUB_TOKEN is not None
 
 if "jira_enabled" not in st.session_state:
-    st.session_state.jira_enabled = bool(JIRA_URL and JIRA_API_TOKEN)
+    st.session_state.jira_enabled = all([JIRA_URL, JIRA_API_TOKEN, JIRA_PROJECT_KEY, JIRA_EMAIL])
 
 # ============================================================================
 # HEADER
@@ -615,8 +383,7 @@ st.markdown(
 # ============================================================================
 
 with st.expander("⚙ Configuration", expanded=False):
-    col1, col2, col3 = st.columns(3)
-    
+    col1, col2 = st.columns(2)
     with col1:
         st.session_state.github_enabled = st.checkbox(
             "Enable GitHub Integration",
@@ -630,21 +397,18 @@ with st.expander("⚙ Configuration", expanded=False):
                 placeholder="owner/repository",
                 help="Example: Deepthi1510/demo1"
             )
-    
     with col2:
         st.session_state.jira_enabled = st.checkbox(
             "Enable Jira Integration",
             value=st.session_state.jira_enabled,
-            help="Create Jira tickets from tasks",
-            disabled=not (JIRA_URL and JIRA_API_TOKEN)
+            help="Create Jira tickets from tasks"
         )
         if st.session_state.jira_enabled:
-            st.info(f"📍 Project: **{JIRA_PROJECT_KEY}**")
-    
-    with col3:
-        st.info("**Integration Status:**\n" + 
-               ("✓ GitHub" if GITHUB_TOKEN else "✗ GitHub") + "\n" +
-               ("✓ Jira" if (JIRA_URL and JIRA_API_TOKEN) else "✗ Jira"))
+            st.caption("Jira settings are loaded from your .env file")
+            if all([JIRA_URL, JIRA_API_TOKEN, JIRA_PROJECT_KEY, JIRA_EMAIL]):
+                st.success(f"Jira project ready: {JIRA_PROJECT_KEY}")
+            else:
+                st.warning("Jira config is incomplete. Check JIRA_URL, JIRA_API_TOKEN, JIRA_PROJECT_KEY, and JIRA_EMAIL.")
 
 # Check Ollama status
 ollama_available = check_ollama_available()
@@ -765,57 +529,23 @@ elif st.session_state.workflow_step == "results":
             
             st.markdown("---")
             
-            # Tasks display using dataframe with enhanced fields
+            # Tasks display using dataframe
             task_data = []
             for task in tasks:
                 task_data.append({
                     "Task": task.get('task_title', 'Untitled'),
+                    "Description": task.get('description', 'No description'),
                     "Priority": task.get('priority', 'Medium'),
-                    "Team": task.get('team', 'Unknown'),
-                    "Deadline": task.get('deadline', 'No deadline'),
-                    "Depends On": task.get('depends_on', 'None'),
-                    "Description": task.get('description', 'No description')
+                    "Team": task.get('team', 'Unknown')
                 })
             
             if task_data:
                 import pandas as pd
                 df = pd.DataFrame(task_data)
-                
-                # Create tabs for different views
-                tab1, tab2, tab3 = st.tabs(["📊 Table View", "📄 JSON Preview", "⬇️ Download"])
-                
-                with tab1:
-                    st.dataframe(df, use_container_width=True, hide_index=True)
-                
-                with tab2:
-                    # JSON Preview
-                    st.markdown("**Raw JSON Format:**")
-                    json_output = {
-                        "meeting_summary": summary,
-                        "total_tasks": len(tasks),
-                        "tasks": task_data
-                    }
-                    st.json(json_output)
-                
-                with tab3:
-                    # Download JSON button
-                    json_string = json.dumps(json_output, indent=2)
-                    st.download_button(
-                        label="📥 Download JSON",
-                        data=json_string,
-                        file_name="meeting_tasks.json",
-                        mime="application/json",
-                        use_container_width=True
-                    )
-                    st.markdown("---")
-                    # Also provide copy-to-clipboard friendly format
-                    st.markdown("**Or copy this JSON:**")
-                    st.code(json_string, language="json", line_numbers=True)
+                st.dataframe(df, use_container_width=True, hide_index=True)
             
             st.markdown("---")
             
-            # Separators and action buttons
-            st.markdown("---")
             # Action buttons
             col1, col2, col3 = st.columns(3)
             
@@ -826,19 +556,27 @@ elif st.session_state.workflow_step == "results":
                     st.session_state.analysis = None
                     st.rerun()
             
-            with col3:
-                if (st.session_state.github_enabled and st.session_state.github_repo) or st.session_state.jira_enabled:
-                    if st.button("Export Issues", use_container_width=True, type="primary"):
-                        st.session_state.workflow_step = "export"
+            with col2:
+                if st.session_state.github_enabled and st.session_state.github_repo:
+                    if st.button("Export to GitHub", use_container_width=True, type="primary"):
+                        st.session_state.workflow_step = "export_github"
                         st.rerun()
                 else:
-                    st.button("Export Issues", use_container_width=True, disabled=True)
+                    st.button("Export to GitHub", use_container_width=True, disabled=True)
+
+            with col3:
+                if st.session_state.jira_enabled:
+                    if st.button("Export to Jira", use_container_width=True, type="primary"):
+                        st.session_state.workflow_step = "export_jira"
+                        st.rerun()
+                else:
+                    st.button("Export to Jira", use_container_width=True, disabled=True)
 
 # ============================================================================
-# WORKFLOW: STEP 4 - EXPORT
+# WORKFLOW: STEP 4 - EXPORT TO GITHUB
 # ============================================================================
 
-elif st.session_state.workflow_step == "export":
+elif st.session_state.workflow_step == "export_github":
     if st.session_state.analysis is None:
         st.error("No analysis available.")
         st.rerun()
@@ -847,16 +585,9 @@ elif st.session_state.workflow_step == "export":
         tasks = analysis.get("tasks", [])
         summary = analysis.get("meeting_summary", "")
         
-        # Show export destination
-        st.markdown("<h2>Export Issues</h2>", unsafe_allow_html=True)
-        
-        destinations = []
-        if st.session_state.github_enabled and st.session_state.github_repo:
-            destinations.append(f"GitHub ({st.session_state.github_repo})")
-        if st.session_state.jira_enabled:
-            destinations.append(f"Jira (Project: {JIRA_PROJECT_KEY})")
-        
-        st.markdown(f"Creating issues in: **{' + '.join(destinations)}**")
+        # Show summary info
+        st.markdown("<h2>Export to GitHub</h2>", unsafe_allow_html=True)
+        st.markdown(f"Creating issues in: **{st.session_state.github_repo}**")
         
         st.markdown("---")
         
@@ -958,44 +689,25 @@ elif st.session_state.workflow_step == "export":
                     assignee_str = st.session_state.task_assignees.get(task_idx, "")
                     assignees = [a.strip() for a in assignee_str.split(",") if a.strip()] if assignee_str else []
                     
-                    task_name = task.get('task_title', 'Task')
-                    st.info(f"Processing: {task_name}")
+                    success, msg = create_github_issue(
+                        st.session_state.github_repo,
+                        task.get('task_title', 'Task'),
+                        task.get('description', ''),
+                        summary,
+                        task.get('priority', 'Medium'),
+                        assignees=assignees
+                    )
                     
-                    # Create GitHub issue if enabled
-                    if st.session_state.github_enabled and st.session_state.github_repo:
-                        success, msg = create_github_issue(
-                            st.session_state.github_repo,
-                            task.get('task_title', 'Task'),
-                            task.get('description', ''),
-                            summary,
-                            task.get('priority', 'Medium'),
-                            assignees=assignees
-                        )
-                        
-                        if success:
-                            created += 1
-                            if assignees:
-                                st.success(f"✓ GitHub: {task_name} → {', '.join(assignees)}")
-                            else:
-                                st.success(f"✓ GitHub: {task_name}")
+                    if success:
+                        created += 1
+                        task_name = task.get('task_title', 'Task')
+                        if assignees:
+                            st.success(f"✓ {task_name} → {', '.join(assignees)}")
                         else:
-                            st.warning(f"⊘ GitHub: {msg}")
-                    
-                    # Create Jira issue if enabled
-                    if st.session_state.jira_enabled:
-                        success, msg = create_jira_issue(
-                            task.get('task_title', 'Task'),
-                            task.get('description', ''),
-                            summary,
-                            task.get('priority', 'Medium'),
-                            team=task.get('team', 'Unknown')
-                        )
-                        
-                        if success:
-                            created += 1
-                            st.success(f"✓ Jira: {msg}")
-                        else:
-                            st.warning(f"⊘ Jira: {msg}")
+                            st.success(f"✓ {task_name}")
+                    else:
+                        failed += 1
+                        st.error(f"✗ {task.get('task_title')}: {msg}")
                     
                     progress_bar.progress(idx / len(tasks_to_create))
                 
@@ -1010,10 +722,7 @@ elif st.session_state.workflow_step == "export":
                     st.markdown(f'<div class="metric-box"><div class="metric-value">{failed}</div><div class="metric-label">Failed</div></div>', 
                                unsafe_allow_html=True)
                 with col3:
-                    total_operations = (len(tasks_to_create) * 
-                                       (1 if st.session_state.github_enabled else 0) + 
-                                       len(tasks_to_create) if st.session_state.jira_enabled else 0)
-                    success_rate = (created / total_operations * 100) if total_operations else 0
+                    success_rate = (created / len(tasks_to_create) * 100) if tasks_to_create else 0
                     st.markdown(f'<div class="metric-box"><div class="metric-value">{success_rate:.0f}%</div><div class="metric-label">Success</div></div>', 
                                unsafe_allow_html=True)
                 
@@ -1030,6 +739,96 @@ elif st.session_state.workflow_step == "export":
                     st.session_state.analysis = None
                     st.session_state.tasks_to_export = {}
                     st.session_state.task_assignees = {}
+                    st.rerun()
+
+# ============================================================================
+# WORKFLOW: STEP 5 - EXPORT TO JIRA
+# ============================================================================
+
+elif st.session_state.workflow_step == "export_jira":
+    if st.session_state.analysis is None:
+        st.error("No analysis available.")
+        st.rerun()
+    else:
+        analysis = st.session_state.analysis
+        tasks = analysis.get("tasks", [])
+        summary = analysis.get("meeting_summary", "")
+
+        st.markdown("<h2>Export to Jira</h2>", unsafe_allow_html=True)
+        st.markdown(f"Creating tickets in: **{JIRA_PROJECT_KEY or 'Unknown project'}**")
+
+        st.markdown("---")
+        st.markdown("#### Select Tasks to Export")
+
+        if "jira_tasks_to_export" not in st.session_state:
+            st.session_state.jira_tasks_to_export = {i: True for i in range(len(tasks))}
+
+        for idx, task in enumerate(tasks):
+            st.session_state.jira_tasks_to_export[idx] = st.checkbox(
+                task.get('task_title', f'Task {idx + 1}'),
+                value=st.session_state.jira_tasks_to_export.get(idx, True),
+                key=f"jira_task_{idx}"
+            )
+
+        st.markdown("---")
+
+        selected_count = sum(1 for v in st.session_state.jira_tasks_to_export.values() if v)
+        st.markdown(f"**{selected_count} task(s) selected**")
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            if st.button("Cancel", use_container_width=True):
+                st.session_state.workflow_step = "results"
+                st.rerun()
+
+        with col2:
+            if st.button("Create Jira Tickets", use_container_width=True, type="primary", disabled=selected_count == 0):
+                st.markdown("---")
+                st.markdown("#### Creating Jira Tickets...")
+
+                progress_bar = st.progress(0)
+                created = 0
+                failed = 0
+
+                tasks_to_create = [tasks[i] for i in range(len(tasks)) if st.session_state.jira_tasks_to_export.get(i, False)]
+
+                for idx, task in enumerate(tasks_to_create, 1):
+                    success, msg = create_jira_issue(
+                        task.get('task_title', 'Task'),
+                        task.get('description', ''),
+                        summary,
+                        task.get('priority', 'Medium')
+                    )
+
+                    if success:
+                        created += 1
+                        st.success(f"✓ {task.get('task_title', 'Task')} → {msg}")
+                    else:
+                        failed += 1
+                        st.error(f"✗ {task.get('task_title', 'Task')}: {msg}")
+
+                    progress_bar.progress(idx / len(tasks_to_create))
+
+                st.markdown("---")
+
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.markdown(f'<div class="metric-box"><div class="metric-value">{created}</div><div class="metric-label">Created</div></div>', unsafe_allow_html=True)
+                with col2:
+                    st.markdown(f'<div class="metric-box"><div class="metric-value">{failed}</div><div class="metric-label">Failed</div></div>', unsafe_allow_html=True)
+                with col3:
+                    success_rate = (created / len(tasks_to_create) * 100) if tasks_to_create else 0
+                    st.markdown(f'<div class="metric-box"><div class="metric-value">{success_rate:.0f}%</div><div class="metric-label">Success</div></div>', unsafe_allow_html=True)
+
+                st.markdown("---")
+                st.success("Jira ticket creation complete!")
+
+                if st.button("Start Over", use_container_width=True):
+                    st.session_state.workflow_step = "input"
+                    st.session_state.transcript = ""
+                    st.session_state.analysis = None
+                    st.session_state.jira_tasks_to_export = {}
                     st.rerun()
 
 # ============================================================================

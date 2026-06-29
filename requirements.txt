@@ -1,5 +1,5 @@
 streamlit==1.28.1
-ollama==0.1.32
+ollama==0.6.2
 openai-whisper==20231117
 spacy==3.7.2
 PyGithub==2.1.1
