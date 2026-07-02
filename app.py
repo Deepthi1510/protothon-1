@@ -174,7 +174,7 @@ st.markdown("""
 # CORE FUNCTIONS
 # ============================================================================
 
-OLLAMA_MODEL = "phi"
+OLLAMA_MODEL = "llama3.1"
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 JIRA_URL = os.getenv("JIRA_URL")
 JIRA_API_TOKEN = os.getenv("JIRA_API_TOKEN")
@@ -196,26 +196,230 @@ def preprocess_text(text: str) -> str:
 
 def analyze_with_ollama(transcript: str) -> Dict:
     """Analyze meeting and extract tasks"""
-    system_prompt = """You are an expert at analyzing engineering meetings and extracting actionable tasks.
-Your response MUST be ONLY a valid JSON object with no other text or markdown.
-Do not include code fences, explanations, or anything else."""
+    system_prompt = """
+You are an AI assistant specialized in analyzing SOFTWARE ENGINEERING meetings.
 
-    user_prompt = f"""Analyze this meeting transcript and extract tasks. 
-Return ONLY this JSON structure with no markdown or extra text:
+Your job is to understand engineering discussions and convert them into structured work items.
+
+STRICT RULES:
+
+1. Ignore greetings, introductions, farewells, jokes, casual conversations, personal reminders, shopping, food, drinks, travel plans, or any discussion unrelated to software engineering.
+
+Examples to IGNORE:
+- Drink coffee
+- Buy a pen
+- Go to the shop
+- Have lunch
+- Birthday reminders
+- Personal appointments
+
+2. Extract ONLY professional engineering work such as:
+- Bug fixes
+- Feature requests
+- API development
+- Backend tasks
+- Frontend tasks
+- UI/UX improvements
+- Database changes
+- Testing
+- Deployment
+- DevOps
+- Documentation
+- Security improvements
+- Performance optimization
+- Code review tasks
+- Refactoring
+- Infrastructure work
+
+3. Also identify important engineering decisions separately.
+
+4. If a task is not related to software engineering, DO NOT include it.
+
+5. Infer task priority only from the meeting discussion.
+
+6. Return exactly ONE valid JSON object.
+
+The JSON must be directly parsable using Python json.loads().
+
+Do not return markdown.
+
+Do not return explanations.
+
+Do not return code fences.
+
+Do not return comments.
+
+Do not return trailing commas.
+
+Do not write anything except the JSON object.
+"""
+
+    user_prompt = f"""
+Read the engineering meeting transcript.
+
+Extract ONLY software engineering work.
+
+Ignore:
+- greetings
+- food
+- drinks
+- shopping
+- personal reminders
+- casual conversation
+
+Return ONLY valid JSON.
+
 {{
-    "meeting_summary": "2-3 sentence summary of the meeting",
-    "tasks": [
-        {{
-            "task_title": "brief task title",
-            "description": "1-2 sentence description",
-            "priority": "High or Medium or Low",
-            "team": "team name or Unknown"
-        }}
-    ]
+  "meeting_summary": "The team discussed fixing the login authentication issue, migrating the database, and updating the dashboard.",
+
+  "key_decisions": [
+    "Use Redis caching."
+  ],
+
+  "tasks": [
+    {{
+      "task_title": "Fix login authentication bug",
+      "description": "Resolve the login authentication issue before the release deadline.",
+      "priority": "High",
+      "team": "Backend",
+      "deadline": "Friday",
+      "depends_on": "None",
+      "reason": "Explicitly assigned during the meeting."
+    }},
+    {{
+      "task_title": "Migrate user database to PostgreSQL",
+      "description": "Move the existing user database from the current database to PostgreSQL.",
+      "priority": "Medium",
+      "team": "Database",
+      "deadline": "Not Mentioned",
+      "depends_on": "None",
+      "reason": "Explicitly discussed during the meeting."
+    }},
+    {{
+      "task_title": "Redesign dashboard",
+      "description": "Update the dashboard interface according to the latest design requirements.",
+      "priority": "Low",
+      "team": "Frontend",
+      "deadline": "Not Mentioned",
+      "depends_on": "Database migration",
+      "reason": "Explicitly assigned to the frontend team."
+    }}
+  ]
 }}
 
-Meeting transcript:
-{transcript}"""
+Rules:
+
+1. meeting_summary must be a concise summary of the engineering discussion.
+
+2. key_decisions must contain only decisions explicitly mentioned.
+
+3. priority:
+
+Return only one of:
+
+High
+Medium
+Low
+
+Use:
+
+High
+- urgent
+- blocking
+- critical bug
+- has a deadline
+
+Medium
+- normal development work
+
+Low
+- enhancement
+- cleanup
+- documentation
+- optional improvements
+
+If uncertain, return "Medium".
+
+4. team:
+Return only the team explicitly mentioned in the transcript.
+If no team is mentioned, return "Unknown".
+Never invent a team.
+
+5. deadline:
+Return only the deadline explicitly mentioned.
+If none is mentioned, return "Not Mentioned".
+Never invent deadlines.
+
+6. depends_on:
+Return only dependencies explicitly mentioned.
+Otherwise return "None".
+
+7. reason:
+Briefly explain why the task was extracted using information from the transcript only.
+
+8. description:
+The description MUST NEVER be empty.
+
+Write one concise sentence (10-25 words) describing what needs to be done.
+
+The description should summarize the task using only information from the transcript.
+
+Do not leave it blank.
+
+IMPORTANT:
+
+Do NOT invent tasks.
+
+Do NOT invent deadlines.
+
+Do NOT invent teams.
+
+Do NOT invent priorities.
+
+If information is missing, use:
+- "Unknown" for team
+- "Not Mentioned" for deadline
+- "Medium" for priority
+- "None" for depends_on
+
+Only extract tasks that are explicitly mentioned or can be directly inferred from the engineering discussion.
+
+Return exactly ONE valid JSON object.
+
+The output must be directly parsable by Python json.loads().
+
+Do not include markdown.
+
+Do not include explanations.
+
+Do not include code fences.
+
+REQUIRED FOR EVERY TASK
+
+Every task object MUST contain ALL of these fields:
+
+task_title
+
+description
+
+priority
+
+team
+
+deadline
+
+depends_on
+
+reason
+
+Never omit a field.
+
+The description field must never be empty.
+
+Meeting:
+
+{transcript}
+"""
 
     try:
         response = ollama.generate(
@@ -226,28 +430,157 @@ Meeting transcript:
         )
         
         response_text = response['response'].strip()
-        
-        # Extract JSON from response
+        print(response_text)
+        # Try parsing the response directly
+        try:
+            response_text = (
+                response_text
+                .replace("None", "null")
+                .replace("True", "true")
+                .replace("False", "false")
+            )
+            parsed = json.loads(response_text)
+
+            # Case 1: Model returned a JSON object
+            if isinstance(parsed, dict):
+                parsed.setdefault("meeting_summary", "")
+                parsed.setdefault("key_decisions", [])
+                parsed.setdefault("tasks", [])
+                for task in parsed["tasks"]:
+                    if not task.get("description", "").strip():
+                        task["description"] = (
+                            f"Complete the task: {task.get('task_title', 'No title')}."
+                        )
+                return parsed
+
+            # Case 2: Model returned only a list of tasks
+            elif isinstance(parsed, list):
+                return {
+                    "meeting_summary": "",
+                    "key_decisions": [],
+                    "tasks": parsed
+                }
+
+        except json.JSONDecodeError:
+            pass
+
+
+       # Fallback: Extract JSON object if extra text exists
         json_start = response_text.find('{')
         json_end = response_text.rfind('}') + 1
-        
+
         if json_start != -1 and json_end > json_start:
-            json_str = response_text[json_start:json_end]
             try:
-                return json.loads(json_str)
-            except json.JSONDecodeError:
+                json_text = response_text[json_start:json_end]
+
+                json_text = (
+                    json_text
+                    .replace("None", "null")
+                    .replace("True", "true")
+                    .replace("False", "false")
+                )
+
+                parsed = json.loads(json_text)
+
+                parsed.setdefault("meeting_summary", "")
+                parsed.setdefault("key_decisions", [])
+                parsed.setdefault("tasks", [])
+                for task in parsed["tasks"]:
+                    if not task.get("description", "").strip():
+                        task["description"] = (
+                            f"Complete the task: {task.get('task_title', 'No title')}."
+                        )
+
+                return parsed
+
+            except:
+                pass
+
+
+        # Fallback: Extract JSON array if model returned only a list
+        array_start = response_text.find('[')
+        array_end = response_text.rfind(']') + 1
+
+        if array_start != -1 and array_end > array_start:
+            try:
+                parsed = json.loads(response_text[array_start:array_end])
                 return {
-                    "meeting_summary": response_text[:300],
-                    "tasks": []
+                    "meeting_summary": "",
+                    "key_decisions": [],
+                    "tasks": parsed
                 }
-        else:
-            return {
-                "meeting_summary": response_text[:300] if response_text else "Could not parse response",
-                "tasks": []
-            }
+            except:
+                pass
+
+
+        # Final fallback
+        return {
+            "meeting_summary": response_text[:300] if response_text else "Could not parse response",
+            "key_decisions": [],
+            "tasks": []
+        }
     
     except Exception as e:
         return {"meeting_summary": f"Analysis failed: {str(e)}", "tasks": []}
+
+def validate_engineering_tasks(tasks):
+    """
+    Filters out tasks that are not related to software engineering.
+    """
+
+    engineering_keywords = [
+        "bug",
+        "fix",
+        "feature",
+        "api",
+        "backend",
+        "frontend",
+        "ui",
+        "ux",
+        "database",
+        "deployment",
+        "deploy",
+        "docker",
+        "testing",
+        "test",
+        "security",
+        "performance",
+        "optimization",
+        "refactor",
+        "repository",
+        "github",
+        "jira",
+        "authentication",
+        "authorization",
+        "login",
+        "cache",
+        "redis",
+        "sql",
+        "server",
+        "application",
+        "module",
+        "integration",
+        "documentation",
+        "ci",
+        "cd",
+        "pipeline",
+        "microservice",
+        "endpoint"
+    ]
+
+    validated = []
+
+    for task in tasks:
+
+        text = (
+            task.get("task_title", "") + " " +
+            task.get("description", "")
+        ).lower()
+
+        if any(keyword in text for keyword in engineering_keywords):
+            validated.append(task)
+
+    return validated
 
 def create_github_issue(repo_name: str, task_title: str, description: str, 
                        summary: str, priority: str, assignees: List[str] = None) -> Tuple[bool, str]:
@@ -470,6 +803,8 @@ elif st.session_state.workflow_step == "analyzing":
     with st.spinner("Processing transcript with AI..."):
         preprocessed = preprocess_text(st.session_state.transcript)
         analysis = analyze_with_ollama(preprocessed)
+        analysis["tasks"] = analysis.get("tasks", [])
+        
         st.session_state.analysis = analysis
     
     # Auto-advance to results
@@ -491,6 +826,7 @@ elif st.session_state.workflow_step == "results":
         analysis = st.session_state.analysis
         tasks = analysis.get("tasks", [])
         summary = analysis.get("meeting_summary", "")
+        key_decisions = analysis.get("key_decisions", [])
         
         st.markdown("<h2>Analysis Results</h2>", unsafe_allow_html=True)
         
@@ -502,7 +838,23 @@ elif st.session_state.workflow_step == "results":
         )
         
         st.markdown("---")
-        
+        # Key Decisions
+        if key_decisions:
+            st.markdown("#### Key Decisions")
+
+            decisions_html = "<ul>"
+
+            for decision in key_decisions:
+                decisions_html += f"<li>{decision}</li>"
+
+            decisions_html += "</ul>"
+
+            st.markdown(
+                f'<div class="summary-box">{decisions_html}</div>',
+                unsafe_allow_html=True
+            )
+
+        st.markdown("---")
         # Tasks metrics
         st.markdown("#### Extracted Tasks")
         
@@ -543,6 +895,29 @@ elif st.session_state.workflow_step == "results":
                 import pandas as pd
                 df = pd.DataFrame(task_data)
                 st.dataframe(df, use_container_width=True, hide_index=True)
+                st.markdown("### Task Details")
+
+                for i, task in enumerate(tasks, 1):
+
+                    with st.expander(f"📌 {i}. {task.get('task_title', 'Task')}"):
+
+                        st.write("**Description:**")
+                        st.write(task.get("description", "Not Available"))
+
+                        st.write("**Priority:**")
+                        st.write(task.get("priority", "Unknown"))
+
+                        st.write("**Team:**")
+                        st.write(task.get("team", "Unknown"))
+
+                        st.write("**Deadline:**")
+                        st.write(task.get("deadline", "Not Mentioned"))
+
+                        st.write("**Depends On:**")
+                        st.write(task.get("depends_on", "None"))
+
+                        st.write("**Reason for Extraction:**")
+                        st.write(task.get("reason", "Not Available"))
             
             st.markdown("---")
             
